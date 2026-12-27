@@ -60,7 +60,9 @@ import {
   SYNC_DISABLED_REASON,
   WorktreeTableSet
 } from '@aiao/rx';
+import type { PushInFlightSession } from '@aiao/rx-plugin-history';
 import { firstValueFrom, type Observable } from 'rxjs';
+import { maxChangeIdOf } from './push-repository.js';
 import { queryCacheEntityIdentifier } from './query-cache-entity-identifier.js';
 
 /** 压缩后每条净操作的类型 */
@@ -70,7 +72,7 @@ type OutboxKind = 'INSERT' | 'UPDATE' | 'DELETE';
 type RemoteWriteVerb = 'create' | 'update' | 'delete';
 
 /** 本模块用到的本地适配器切面：系统表仓储 + 两条不入队的裸 SQL 出口 */
-interface OutboxLocalAdapter extends Pick<AiaoRxAdapterLocalBase, 'assertStorageWritable'> {
+interface OutboxLocalAdapter extends Pick<AiaoRxAdapterLocalBase, 'assertStorageWritable' | 'transaction'> {
   getRepository<T extends EntityType, RT extends IRepository<T> = IRepository<T>>(EntityType: T): RT;
   upsertMany<T>(entityName: string, data: T[]): Observable<void>;
   deleteByIds(entityName: string, ids: string[]): Observable<void>;
@@ -111,7 +113,12 @@ export interface QueryCacheOutboxResult {
   discarded: number;
   /** 远端状态已经满足意图、一个请求都没发的净操作数 */
   noop: number;
-  /** 水位线推进到的 change id；本轮没有推进时为 `null` */
+  /**
+   * 水位线推进到的 change id；本轮没有推进时为 `null`
+   *
+   * @remarks
+   * 补发途中有改动被重做复活、排在它之下时不推进：这一轮发过的下一轮会再判一次。
+   */
   watermark: number | null;
   /**
    * 冲突判定中远端胜出的实体 id —— 也就是离线期间的本地改动被丢掉的那批。
@@ -241,6 +248,9 @@ const inflight = new WeakMap<AiaoRx, Map<string, Promise<QueryCacheOutboxResult>
  * 「本地变更对应的远端 changelog 行」，REST 路径根本没有这个 id，写进去会让
  * `pull-conflict-utils` 与待推计数读到一个不存在的引用。
  *
+ * **别的标签页途中重做**：重做沿用原来的编号，这一轮没读到它、水位线却可能越过它。有这样的改动时水位线不推进，
+ * 下一轮连同已经发过的一起重新判定；远端这时已经是本机写的值，它们可能列进 `conflicts`，两端内容一致。
+ *
  * **重放完有两笔本地写：先推水位线，再修判负行的本地缓存**。做不成时看水位线停在哪里：
  *
  * - 没有推进，或者缓存没有提交、水位线随之退回：错误抛出，下一轮重新判定；
@@ -279,6 +289,17 @@ export function flushQueryCacheOutbox(
   return started;
 }
 
+/** 一轮重放的对象：哪个仓库、哪条分支、推到了哪儿 */
+interface OutboxTarget {
+  readonly namespace: string;
+  readonly entity: string;
+  readonly branchId: string;
+  readonly repoSync: AiaoRxSync;
+  readonly repoSyncRepo: IRepository<typeof AiaoRxSync>;
+  readonly changeRepo: IRepository<typeof AiaoRxChange>;
+  readonly localAdapter: OutboxLocalAdapter;
+}
+
 /** 一轮的空结果基线 */
 const emptyResult = (namespace: string, entity: string): QueryCacheOutboxResult => ({
   repository: { namespace, entity },
@@ -299,6 +320,8 @@ async function runOutboxFlush(
   conflictResolver: ConflictResolver
 ): Promise<QueryCacheOutboxResult> {
   const syncType = resolveQueryCacheSyncType(rx, namespace, entity);
+  // 开头就取：补发途中断开，`versionManager` 会跟着历史插件一起拿走
+  const { syncBridge } = rx.versionManager;
 
   const branch = await getCurrentBranch(rx, WorktreeTableSet.MAIN);
   const { adapter } = await getLocalSystemRepositories(rx);
@@ -314,12 +337,65 @@ async function runOutboxFlush(
   }
 
   const changeRepo = localAdapter.getRepository(AiaoRxChange);
-  const pending = await queryOutboxChanges(changeRepo, namespace, entity, branch.id, repoSync.lastPushedChangeId);
-  if (pending.length === 0) {
+  const selected = await queryOutboxChanges(changeRepo, namespace, entity, branch.id, repoSync.lastPushedChangeId);
+  if (selected.length === 0) {
     return emptyResult(namespace, entity);
   }
 
-  const maxChangeId = pending.reduce((max, change) => (change.id > max ? change.id : max), pending[0].id);
+  const inFlight = syncBridge.pushInFlight.session();
+  try {
+    const target = { namespace, entity, branchId: branch.id, repoSync, repoSyncRepo, changeRepo, localAdapter };
+    const pending = await claimOutboxChanges(target, selected, inFlight);
+    return pending.length === 0 ?
+        emptyResult(namespace, entity)
+      : await replayOutbox(rx, target, pending, conflictResolver);
+  } finally {
+    // 先放开再重查：反过来查到的还是补发途中的样子
+    inFlight.release();
+    syncBridge.refreshPushProgress();
+  }
+}
+
+/**
+ * 认领选出的这批变更，再按同一口径复查，往远端发的只是复查的结果。
+ *
+ * @returns 认领之后还在队里的；认领之前选出、随后被撤销的不在其中
+ *
+ * @remarks
+ * 撤销与重做按「水位线 + 在飞认领」判断一条变更推没推，而水位线到重放结束才写。先认领再复查，与 `pushRepository` 同一个次序：
+ * 认领之前已经提交的撤销，复查读得到它的标记；之后才开始的，写事务里看得到认领，自己中止。
+ */
+async function claimOutboxChanges(
+  { namespace, entity, branchId, repoSync, changeRepo }: OutboxTarget,
+  selected: readonly AiaoRxChange[],
+  inFlight: PushInFlightSession
+): Promise<AiaoRxChange[]> {
+  const claimedChangeId = maxChangeIdOf(selected);
+  inFlight.claim(`${namespace}:${entity}`, claimedChangeId);
+  return queryOutboxChanges(changeRepo, namespace, entity, branchId, repoSync.lastPushedChangeId, claimedChangeId);
+}
+
+/** 重放认领好的一批变更（非空），再推进水位线、修判负行的本地缓存 */
+async function replayOutbox(
+  rx: AiaoRx,
+  target: OutboxTarget,
+  pending: AiaoRxChange[],
+  conflictResolver: ConflictResolver
+): Promise<QueryCacheOutboxResult> {
+  const { namespace, entity, branchId, repoSync, repoSyncRepo, changeRepo, localAdapter } = target;
+  // `update()` 会改 `repoSync`，这一轮开始时的水位线与推送时间要先取。这一轮才建的记录上它们是 undefined，写回去要写成 null
+  const previous = {
+    lastPushedChangeId: repoSync.lastPushedChangeId ?? null,
+    lastPushedAt: repoSync.lastPushedAt ?? null
+  };
+  const snapshot: ReplaySnapshot = {
+    namespace,
+    entity,
+    branchId,
+    since: previous.lastPushedChangeId,
+    read: new Set(pending.map(({ id }) => id))
+  };
+  const maxChangeId = maxChangeIdOf(pending);
   const entries = buildOutboxEntries(pending);
   const base = { ...emptyResult(namespace, entity), originalCount: pending.length };
 
@@ -328,8 +404,8 @@ async function runOutboxFlush(
   // 重新查出来重新压缩，还会被待推计数一直算作「待推」。
   // 不写 `lastPushedAt` —— 没有任何数据真的发出去，那是纯展示字段，不该被伪造。
   if (entries.length === 0) {
-    await repoSyncRepo.update(repoSync, { lastPushedChangeId: maxChangeId, updatedAt: new Date() });
-    return { ...base, compacted: pending.length, watermark: maxChangeId };
+    const advanced = await advanceUnlessRevived(target, snapshot, maxChangeId, { updatedAt: new Date() });
+    return { ...base, compacted: pending.length, watermark: advanced ? maxChangeId : null };
   }
 
   // 重放完要推进水位线：本地还写不进去就不发，否则每次重试都把同一批重放一遍
@@ -365,40 +441,29 @@ async function runOutboxFlush(
   // 远端行在推进水位线之前取：取不到就整轮停下，水位线不动
   const restoreRows = await fetchRestoreRows(remoteAdapter, identifier, run);
   const repair = () =>
-    repairLocalCache(localAdapter, identifier, restoreRows, run.dropIds, {
-      changeRepo,
-      namespace,
-      entity,
-      branchId: branch.id,
-      maxChangeId
-    });
+    repairLocalCache(localAdapter, identifier, restoreRows, run.dropIds, { changeRepo, ...snapshot });
 
   // 整批没推完时，已经结算掉的那一段也让水位线跟上去。不跟的话，下一轮会把这些
   // 已经推上去的行重新判定一次 —— 那时远端的 `updatedAt` 是我们自己写的，LWW 判本地输，
   // 一次成功的推送就被报成冲突。
   const completed = run.failures.length === 0;
-  const watermark = completed ? maxChangeId : settledWatermark(entries, run.settled, maxChangeId);
-  if (watermark <= (repoSync.lastPushedChangeId ?? 0)) {
+  const watermark = completed ? maxChangeId : settledWatermark(pending, entries, run.settled);
+  if (watermark === undefined) {
     await repair();
     return toResult(run);
   }
 
-  // `update()` 会改这个对象，退回用的旧值要先取。这一轮才建的记录上它们是 undefined，写回去要写成 null
-  const previous = {
-    lastPushedChangeId: repoSync.lastPushedChangeId ?? null,
-    lastPushedAt: repoSync.lastPushedAt ?? null
-  };
   let landed = false;
+  let kept = false;
   const now = new Date();
   // 没推完就不写 `lastPushedAt`：那是纯展示字段，不该记成一次完整的推送
-  const advancing = repoSyncRepo.update(repoSync, {
-    lastPushedChangeId: watermark,
+  const advancing = advanceUnlessRevived(target, snapshot, watermark, {
     ...(completed && { lastPushedAt: now }),
     updatedAt: now
   });
   // 先推水位线、再修缓存：反过来的话，修复没落盘之后水位线就写不进去了，推上去的行下一轮要重新判定
   await settleCommitted(
-    advancing.then(() => void (landed = true)),
+    advancing.then(advanced => void ([landed, kept] = [advanced, !advanced])),
     repair
   ).catch(async (error: unknown) => {
     // 水位线过去了、修复却没有提交：退回去，下一轮重新判定
@@ -410,7 +475,30 @@ async function runOutboxFlush(
     // 水位线停在推进后的位置，这些行不会再判一遍：抛出去，判负的那些就再也没人知道了
     run.failures.push({ entityId: null, error: settled });
   });
-  return { ...toResult(run), watermark };
+  return { ...toResult(run), watermark: kept ? null : watermark };
+}
+
+/**
+ * 推进水位线；读队列之后有改动被重做复活、落在它之下时不推进
+ *
+ * @returns 推进了没有
+ *
+ * @remarks
+ * 与 `push-repository.ts` 的 `advanceWatermark` 同一个道理：别的标签页的重做拦不住，复查要和写水位线在同一个事务里。
+ * REST 没有逐条回执，水位线不动时这一轮发过的下一轮会再判一次。
+ */
+function advanceUnlessRevived(
+  { repoSync, localAdapter }: OutboxTarget,
+  snapshot: ReplaySnapshot,
+  lastPushedChangeId: number,
+  stamps: Partial<Pick<AiaoRxSync, 'lastPushedAt' | 'updatedAt'>>
+): Promise<boolean> {
+  return localAdapter.transaction(async executor => {
+    const changeRepo = executor.getRepository(AiaoRxChange);
+    if ((await queryUnreadChanges(changeRepo, snapshot, lastPushedChangeId)).length > 0) return false;
+    await executor.getRepository(AiaoRxSync).update(repoSync, { lastPushedChangeId, ...stamps });
+    return true;
+  });
 }
 
 /**
@@ -606,13 +694,16 @@ function resolveQueryCacheSyncType(rx: AiaoRx, namespace: string, entity: string
  *
  * 水位线为 `null` 时**不加** `id` 条件：`id > null` 在 SQL 里恒为 NULL，会把整批筛空，
  * 于是「从未推送过」的仓库永远推不出第一批。
+ *
+ * @param upTo - 只查到这个变更号为止；认领之后的复查用它，不把认领之后才写的带进这一轮
  */
 async function queryOutboxChanges(
   changeRepo: IRepository<typeof AiaoRxChange>,
   namespace: string,
   entity: string,
   branchId: string,
-  lastPushedChangeId: number | null
+  lastPushedChangeId: number | null,
+  upTo?: number
 ): Promise<AiaoRxChange[]> {
   const rules: AiaoRxChangeRuleGroup['rules'] = [
     { field: 'namespace', operator: '=', value: namespace },
@@ -627,6 +718,9 @@ async function queryOutboxChanges(
 
   if (lastPushedChangeId !== null) {
     rules.push({ field: 'id', operator: '>', value: lastPushedChangeId });
+  }
+  if (upTo !== undefined) {
+    rules.push({ field: 'id', operator: '<=', value: upTo });
   }
 
   return changeRepo.find({
@@ -764,13 +858,14 @@ async function replayPhases(
 /**
  * 失败轮次里水位线还能推到哪。
  *
- * @param entries - 本轮的全部净操作
- * @param maxChangeId - 本批变更行的最大 id
- * @returns 可安全写回的 `lastPushedChangeId`
+ * @param pending - 本轮取出的变更行，按 id 升序
+ * @param entries - 它们压缩出的全部净操作
+ * @returns 可安全写回的 `lastPushedChangeId`；最早那条就没结算时为 `undefined`，水位线不动
  *
  * @remarks
- * 取「最早那条**没结算**的变更行 id 减一」：这个位置之前的行全都已经有了归宿，再查出来
- * 只会被重判一次；这个位置之后的行一条都不能被越过。全部结算完时直接给 `maxChangeId`。
+ * 取「最早那条**没结算**的变更行」前面的那一条：到它为止的行全都已经有了归宿，再查出来
+ * 只会被重判一次；它之后的行一条都不能被越过。不取「没结算的那条 id 减一」：两者之间可能夹着
+ * 撤销掉的变更，越过了它，重做就再也推不上去，而这一轮根本没有把它后面的东西推出去。
  *
  * 残留的一段：同一批里 A、B 两个实体的变更行交错（A₁ B₁ A₂），B 没结算而 A 结算了，
  * 下界被 B₁ 钉住，A₂ 下一轮照样要重判一次。彻底消掉它需要**逐行**的已推标记，而
@@ -778,13 +873,15 @@ async function replayPhases(
  * 借用它会污染拉取侧的判据。真正的出路是加一个属于出站的持久标记 —— 那是一次 schema
  * 变更，不在本次修复的范围里。
  */
-function settledWatermark(entries: readonly OutboxEntry[], settled: ReadonlySet<OutboxEntry>, maxChangeId: number) {
-  let lowestPending: number | undefined;
-  for (const entry of entries) {
-    if (settled.has(entry)) continue;
-    if (lowestPending === undefined || entry.minChangeId < lowestPending) lowestPending = entry.minChangeId;
-  }
-  return lowestPending === undefined ? maxChangeId : lowestPending - 1;
+function settledWatermark(
+  pending: readonly AiaoRxChange[],
+  entries: readonly OutboxEntry[],
+  settled: ReadonlySet<OutboxEntry>
+): number | undefined {
+  const lowestUnsettled = entries
+    .filter(entry => !settled.has(entry))
+    .reduce((lowest, { minChangeId }) => Math.min(lowest, minChangeId), Infinity);
+  return pending.findLast(({ id }) => id < lowestUnsettled)?.id;
 }
 
 /** 判定单条净操作的去向并执行 */
@@ -937,44 +1034,32 @@ function remoteWrite(
   return remoteAdapter.update ? remoteAdapter.update(identifier, entry.entityId, patch) : null;
 }
 
-/** {@link repairLocalCache} 判定「这批 id 里谁被新写盖过」所需的快照上下文 */
-interface RepairSnapshot {
-  changeRepo: IRepository<typeof AiaoRxChange>;
+/** 这一轮读队列时看到了什么 */
+interface ReplaySnapshot {
   /** 本地系统表的条件按独立的 namespace / entity 两列查，不用远端那个实体标识 */
   namespace: string;
   entity: string;
   branchId: string;
-  /** 本轮重放开始时 `pending` 的最大变更行 id —— 判定起点,见 {@link findEntityIdsWithNewerPendingChanges} */
-  maxChangeId: number;
+  /** 这一轮开始时的水位线 */
+  since: number | null;
+  /** 读到的变更行 id */
+  read: ReadonlySet<number>;
 }
 
 /**
- * 查一遍这批实体里谁在本轮快照之后又产生了新的待推变更。
- *
- * @returns 有新变更的实体 id 集合
+ * 现在排在队里、这一轮却没读到的变更：读队列之后新写的，或者被重做复活的
  *
  * @remarks
- * RV-055：`repairLocalCache` 要把 KEEP_REMOTE 判负的那些行覆盖回远端取到的投影，但判负
- * 是对着 `runOutboxFlush` 开头那份 `pending` 快照做的 —— 决定做完、`findByIds` 响应还在
- * 网络上滞留的这段时间里，用户完全可能在同一个实体上又写了一笔离线改动。那次新写有
- * 它自己的 `AiaoRxChange` 行，而触发器写入的变更 id 是自增的，必然大于本轮快照的
- * `maxChangeId`——不用比时间戳（铁律：不用计时式修复），只用这一条单调递增的序号就能
- * 确定「是不是本轮判过负之后才出现的」。命中的那些 id 对应的修复必须跳过：旧判决覆盖
- * 的是「本轮快照里的状态」，而本地此刻的真实状态已经是那笔新写，拿旧判决去盖，等于让
- * 一次已经提交的新写无声消失，且发起它的人永远不会知道。
- *
- * 查询条件复用 {@link queryOutboxChanges}：同分支、未推送、未回滚、`id > maxChangeId`，
- * 与「谁还排在出站队列里」同一个口径，不开第二份判据。
+ * 查询条件复用 {@link queryOutboxChanges}，与「谁还排在出站队列里」同一个口径，不开第二份判据。
+ * 不能只找编号更大的：重做沿用原来的编号。
  */
-async function findEntityIdsWithNewerPendingChanges(snapshot: RepairSnapshot): Promise<ReadonlySet<string>> {
-  const newer = await queryOutboxChanges(
-    snapshot.changeRepo,
-    snapshot.namespace,
-    snapshot.entity,
-    snapshot.branchId,
-    snapshot.maxChangeId
-  );
-  return new Set(newer.map(change => String(change.entityId)));
+async function queryUnreadChanges(
+  changeRepo: IRepository<typeof AiaoRxChange>,
+  { namespace, entity, branchId, since, read }: ReplaySnapshot,
+  upTo?: number
+): Promise<AiaoRxChange[]> {
+  const queued = await queryOutboxChanges(changeRepo, namespace, entity, branchId, since, upTo);
+  return queued.filter(({ id }) => !read.has(id));
 }
 
 /** 取判负那些行的远端版本，供 {@link repairLocalCache} 覆盖本地缓存；一条都没判负就不发请求 */
@@ -1009,13 +1094,14 @@ async function repairLocalCache(
   identifier: string,
   rows: readonly QueryCacheEntity[],
   dropIds: readonly string[],
-  snapshot: RepairSnapshot
+  { changeRepo, ...snapshot }: ReplaySnapshot & { changeRepo: IRepository<typeof AiaoRxChange> }
 ): Promise<void> {
   if (rows.length === 0 && dropIds.length === 0) {
     return;
   }
 
-  const superseded = await findEntityIdsWithNewerPendingChanges(snapshot);
+  const unread = await queryUnreadChanges(changeRepo, snapshot);
+  const superseded = new Set(unread.map(change => String(change.entityId)));
 
   const freshRows = rows.filter(row => !superseded.has(row.id));
   if (freshRows.length > 0) {
